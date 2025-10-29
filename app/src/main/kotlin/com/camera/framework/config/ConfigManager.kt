@@ -100,7 +100,7 @@ class ConfigManager(private val context: Context) {
         
         // 获取对焦模式
         val afModes = characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
-            ?.mapNotNull { convertAfMode(it) } ?: emptyList()
+            ?.toList()?.mapNotNull { convertAfMode(it) } ?: emptyList()
         
         // 获取闪光灯模式
         val hasFlash = characteristics.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) ?: false
