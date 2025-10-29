@@ -4,6 +4,8 @@ import android.content.Context
 import android.hardware.camera2.*
 import android.hardware.camera2.params.MeteringRectangle
 import android.media.ImageReader
+import android.media.MediaRecorder
+import android.os.Build
 import android.os.Handler
 import android.util.Log
 import android.util.Range
@@ -63,6 +65,12 @@ class Camera2Engine(
     /** 预览Surface */
     private var previewSurface: Surface? = null
     
+    /** 录制相关 */
+    private var mediaRecorder: MediaRecorder? = null
+    private var recordCallback: RecordCallback? = null
+    private var recordStartTime: Long = 0
+    private var currentRecordConfig: RecordConfig? = null
+    
     /** 回调接口 */
     private var cameraStateCallback: CameraStateCallback? = null
     private var previewCallback: PreviewCallback? = null
@@ -88,6 +96,10 @@ class Camera2Engine(
     
     fun setCaptureCallback(callback: CaptureCallback?) {
         this.captureCallback = callback
+    }
+    
+    fun setRecordCallback(callback: RecordCallback?) {
+        this.recordCallback = callback
     }
     
     fun setFocusCallback(callback: FocusCallback?) {
@@ -124,6 +136,9 @@ class Camera2Engine(
         logInfo("Closing camera")
         
         try {
+            // 释放录制资源
+            releaseMediaRecorder()
+            
             captureSession?.close()
             captureSession = null
             
@@ -136,6 +151,7 @@ class Camera2Engine(
             previewSurface = null
             previewRequestBuilder = null
             currentCameraId = null
+            currentRecordConfig = null
             
             logInfo("Camera closed")
         } catch (e: Exception) {
@@ -176,15 +192,33 @@ class Camera2Engine(
         logInfo("Selected preview size: ${finalSize.width}x${finalSize.height}")
         
         try {
+            // 预先创建 ImageReader 用于拍照
+            val captureSize = configManager.validateCaptureSize(cameraId, null)
+            if (imageReader == null || imageReader?.width != captureSize.width) {
+                imageReader?.close()
+                imageReader = ImageReader.newInstance(
+                    captureSize.width,
+                    captureSize.height,
+                    android.graphics.ImageFormat.JPEG,
+                    IMAGE_READER_MAX_IMAGES
+                ).apply {
+                    setOnImageAvailableListener(imageAvailableListener, threadManager.getCallbackHandler())
+                }
+                logInfo("Created ImageReader: ${captureSize.width}x${captureSize.height}")
+            }
+            
             // 创建预览请求
             previewRequestBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                 addTarget(surface)
                 applyDefaultParameters(this, cameraId)
             }
             
-            // 创建捕获会话
+            // 创建捕获会话，同时包含预览和拍照的 surface
+            val surfaces = mutableListOf(surface)
+            imageReader?.surface?.let { surfaces.add(it) }
+            
             device.createCaptureSession(
-                listOf(surface),
+                surfaces,
                 sessionStateCallback,
                 threadManager.getCameraHandler()
             )
@@ -230,29 +264,18 @@ class Camera2Engine(
             "Capture session is null"
         )
         
+        val reader = imageReader ?: throw CameraException(
+            CameraErrorCode.CONFIGURE_FAILED,
+            "ImageReader is null, preview not started"
+        )
+        
         threadManager.runOnMainThread {
             captureCallback?.onCaptureStarted()
         }
         
         try {
-            // 验证拍照尺寸
-            val captureSize = configManager.validateCaptureSize(cameraId, config.captureSize)
-            
-            // 创建ImageReader
-            if (imageReader == null || imageReader?.width != captureSize.width) {
-                imageReader?.close()
-                imageReader = ImageReader.newInstance(
-                    captureSize.width,
-                    captureSize.height,
-                    config.imageFormat,
-                    IMAGE_READER_MAX_IMAGES
-                ).apply {
-                    setOnImageAvailableListener(imageAvailableListener, threadManager.getCallbackHandler())
-                }
-            }
-            
             val captureBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
-                addTarget(imageReader!!.surface)
+                addTarget(reader.surface)
                 applyDefaultParameters(this, cameraId)
                 
                 // 设置JPEG质量
@@ -280,6 +303,249 @@ class Camera2Engine(
             threadManager.runOnMainThread {
                 captureCallback?.onCaptureFailed(error.errorCode, error.message ?: "")
             }
+        }
+    }
+    
+    /**
+     * 开始录制
+     */
+    fun startRecording(config: RecordConfig) {
+        logInfo("Starting recording: ${config.outputPath}")
+        
+        val device = cameraDevice ?: throw CameraException(
+            CameraErrorCode.CAMERA_NOT_OPENED,
+            "Camera device is null"
+        )
+        
+        val cameraId = currentCameraId ?: throw CameraException(
+            CameraErrorCode.CAMERA_NOT_OPENED,
+            "Camera ID is null"
+        )
+        
+        val surface = previewSurface ?: throw CameraException(
+            CameraErrorCode.CONFIGURE_FAILED,
+            "Preview surface is null"
+        )
+        
+        currentRecordConfig = config
+        
+        try {
+            // 验证视频尺寸
+            val videoSize = configManager.validateVideoSize(cameraId, config.videoSize)
+            logInfo("Video size: ${videoSize.width}x${videoSize.height}")
+            
+            // 创建MediaRecorder
+            mediaRecorder = createMediaRecorder(config, videoSize)
+            
+            // 准备MediaRecorder
+            mediaRecorder?.prepare()
+            
+            // 重新创建capture session，包含预览和录制surface
+            val recordSurface = mediaRecorder?.surface ?: throw CameraException(
+                CameraErrorCode.CONFIGURE_FAILED,
+                "MediaRecorder surface is null"
+            )
+            
+            val surfaces = mutableListOf(surface, recordSurface)
+            
+            // 创建录制请求
+            val recordRequestBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                addTarget(surface)
+                addTarget(recordSurface)
+                applyDefaultParameters(this, cameraId)
+            }
+            
+            // 配置session
+            device.createCaptureSession(
+                surfaces,
+                object : CameraCaptureSession.StateCallback() {
+                    override fun onConfigured(session: CameraCaptureSession) {
+                        captureSession = session
+                        try {
+                            session.setRepeatingRequest(
+                                recordRequestBuilder.build(),
+                                null,
+                                threadManager.getCallbackHandler()
+                            )
+                            
+                            // 开始录制
+                            mediaRecorder?.start()
+                            recordStartTime = System.currentTimeMillis()
+                            
+                            threadManager.runOnMainThread {
+                                recordCallback?.onRecordStarted(config.outputPath)
+                            }
+                            
+                            logInfo("Recording started")
+                        } catch (e: Exception) {
+                            logError("Failed to start recording: ${e.message}")
+                            releaseMediaRecorder()
+                            val error = errorHandler.handleException(e, "startRecording")
+                            threadManager.runOnMainThread {
+                                recordCallback?.onRecordError(error.errorCode, error.message ?: "")
+                            }
+                        }
+                    }
+                    
+                    override fun onConfigureFailed(session: CameraCaptureSession) {
+                        logError("Record session configuration failed")
+                        releaseMediaRecorder()
+                        threadManager.runOnMainThread {
+                            recordCallback?.onRecordError(
+                                CameraErrorCode.CONFIGURE_FAILED,
+                                "Failed to configure record session"
+                            )
+                        }
+                    }
+                },
+                threadManager.getCameraHandler()
+            )
+            
+        } catch (e: Exception) {
+            releaseMediaRecorder()
+            throw errorHandler.handleException(e, "startRecording")
+        }
+    }
+    
+    /**
+     * 停止录制
+     */
+    fun stopRecording() {
+        logInfo("Stopping recording")
+        
+        val config = currentRecordConfig ?: throw CameraException(
+            CameraErrorCode.OPERATION_NOT_ALLOWED,
+            "No recording in progress"
+        )
+        
+        val duration = System.currentTimeMillis() - recordStartTime
+        val outputPath = config.outputPath
+        
+        try {
+            // 停止MediaRecorder
+            mediaRecorder?.stop()
+            releaseMediaRecorder()
+            
+            // 重启预览
+            previewSurface?.let { surface ->
+                val device = cameraDevice
+                val cameraId = currentCameraId
+                if (device != null && cameraId != null) {
+                    // 重新创建预览session
+                    val surfaces = mutableListOf(surface)
+                    imageReader?.surface?.let { surfaces.add(it) }
+                    
+                    previewRequestBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                        addTarget(surface)
+                        applyDefaultParameters(this, cameraId)
+                    }
+                    
+                    device.createCaptureSession(
+                        surfaces,
+                        sessionStateCallback,
+                        threadManager.getCameraHandler()
+                    )
+                }
+            }
+            
+            threadManager.runOnMainThread {
+                recordCallback?.onRecordStopped(outputPath, duration)
+            }
+            
+            logInfo("Recording stopped, duration: ${duration}ms")
+            
+        } catch (e: Exception) {
+            releaseMediaRecorder()
+            val error = errorHandler.handleException(e, "stopRecording")
+            threadManager.runOnMainThread {
+                recordCallback?.onRecordError(error.errorCode, error.message ?: "")
+            }
+        }
+        
+        currentRecordConfig = null
+    }
+    
+    /**
+     * 创建MediaRecorder
+     */
+    private fun createMediaRecorder(config: RecordConfig, videoSize: Size): MediaRecorder {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            MediaRecorder(context)
+        } else {
+            @Suppress("DEPRECATION")
+            MediaRecorder()
+        }.apply {
+            // 设置音频源
+            if (config.enableAudio) {
+                setAudioSource(MediaRecorder.AudioSource.MIC)
+            }
+            
+            // 设置视频源
+            setVideoSource(MediaRecorder.VideoSource.SURFACE)
+            
+            // 设置输出格式
+            setOutputFormat(config.outputFormat)
+            
+            // 设置输出文件
+            setOutputFile(config.outputPath)
+            
+            // 设置视频编码器
+            setVideoEncoder(config.videoEncoder)
+            
+            // 设置音频编码器
+            if (config.enableAudio) {
+                setAudioEncoder(config.audioEncoder)
+            }
+            
+            // 设置视频尺寸
+            setVideoSize(videoSize.width, videoSize.height)
+            
+            // 设置视频帧率
+            setVideoFrameRate(config.videoFrameRate)
+            
+            // 设置视频码率
+            setVideoEncodingBitRate(config.videoBitRate)
+            
+            // 设置音频参数
+            if (config.enableAudio) {
+                setAudioEncodingBitRate(config.audioBitRate)
+                setAudioSamplingRate(config.audioSampleRate)
+            }
+            
+            // 设置最大时长
+            if (config.maxDuration > 0) {
+                setMaxDuration(config.maxDuration.toInt())
+            }
+            
+            // 设置最大文件大小
+            if (config.maxFileSize > 0) {
+                setMaxFileSize(config.maxFileSize)
+            }
+            
+            // 设置视频旋转
+            val cameraId = currentCameraId ?: ""
+            val characteristics = configManager.getCameraCharacteristics(cameraId)
+            val sensorOrientation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
+            val facing = configManager.getCameraCapabilities(cameraId).cameraFacing
+            val rotation = CameraUtils.calculateJpegOrientation(
+                sensorOrientation,
+                0, // TODO: Get actual display rotation
+                facing == CameraFacing.FRONT
+            )
+            setOrientationHint(rotation)
+        }
+    }
+    
+    /**
+     * 释放MediaRecorder
+     */
+    private fun releaseMediaRecorder() {
+        try {
+            mediaRecorder?.reset()
+            mediaRecorder?.release()
+            mediaRecorder = null
+        } catch (e: Exception) {
+            logError("Error releasing MediaRecorder: ${e.message}")
         }
     }
     

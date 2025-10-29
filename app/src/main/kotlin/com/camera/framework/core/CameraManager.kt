@@ -87,6 +87,7 @@ class CameraManager(private val context: Context) {
             setCameraStateCallback(internalCameraStateCallback)
             setPreviewCallback(internalPreviewCallback)
             setCaptureCallback(internalCaptureCallback)
+            setRecordCallback(internalRecordCallback)
         }
         
         // 转换状态
@@ -253,6 +254,59 @@ class CameraManager(private val context: Context) {
                 stateManager.transitionTo(CameraState.PREVIEWING)
                 threadManager.runOnMainThread {
                     captureCallback?.onCaptureFailed(error.errorCode, error.message ?: "")
+                }
+            }
+        }
+    }
+    
+    /**
+     * 开始录制
+     */
+    fun startRecording(config: RecordConfig) {
+        logInfo("Starting recording: ${config.outputPath}")
+        
+        if (!stateManager.canExecute(StateOperation.START_RECORDING)) {
+            throw CameraException(
+                CameraErrorCode.OPERATION_NOT_ALLOWED,
+                "Cannot start recording in current state: ${stateManager.getCurrentState()}"
+            )
+        }
+        
+        threadManager.runOnCameraThread {
+            try {
+                stateManager.transitionTo(CameraState.RECORDING)
+                camera2Engine?.startRecording(config)
+            } catch (e: Exception) {
+                val error = errorHandler.handleException(e, "startRecording")
+                stateManager.transitionTo(CameraState.PREVIEWING)
+                threadManager.runOnMainThread {
+                    recordCallback?.onRecordError(error.errorCode, error.message ?: "")
+                }
+            }
+        }
+    }
+    
+    /**
+     * 停止录制
+     */
+    fun stopRecording() {
+        logInfo("Stopping recording")
+        
+        if (!stateManager.canExecute(StateOperation.STOP_RECORDING)) {
+            throw CameraException(
+                CameraErrorCode.OPERATION_NOT_ALLOWED,
+                "Cannot stop recording in current state: ${stateManager.getCurrentState()}"
+            )
+        }
+        
+        threadManager.runOnCameraThread {
+            try {
+                camera2Engine?.stopRecording()
+                stateManager.transitionTo(CameraState.PREVIEWING)
+            } catch (e: Exception) {
+                val error = errorHandler.handleException(e, "stopRecording")
+                threadManager.runOnMainThread {
+                    recordCallback?.onRecordError(error.errorCode, error.message ?: "")
                 }
             }
         }
@@ -516,6 +570,38 @@ class CameraManager(private val context: Context) {
             stateManager.transitionTo(CameraState.PREVIEWING)
             threadManager.runOnMainThread {
                 captureCallback?.onCaptureFailed(errorCode, message)
+            }
+        }
+    }
+    
+    private val internalRecordCallback = object : RecordCallback {
+        override fun onRecordStarted(outputPath: String) {
+            threadManager.runOnMainThread {
+                recordCallback?.onRecordStarted(outputPath)
+            }
+        }
+        
+        override fun onRecordPaused() {
+            threadManager.runOnMainThread {
+                recordCallback?.onRecordPaused()
+            }
+        }
+        
+        override fun onRecordResumed() {
+            threadManager.runOnMainThread {
+                recordCallback?.onRecordResumed()
+            }
+        }
+        
+        override fun onRecordStopped(outputPath: String, duration: Long) {
+            threadManager.runOnMainThread {
+                recordCallback?.onRecordStopped(outputPath, duration)
+            }
+        }
+        
+        override fun onRecordError(errorCode: Int, message: String) {
+            threadManager.runOnMainThread {
+                recordCallback?.onRecordError(errorCode, message)
             }
         }
     }

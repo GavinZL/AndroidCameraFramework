@@ -3,10 +3,14 @@ package com.camera.framework.sample
 import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.ImageFormat
+import android.graphics.Matrix
+import android.graphics.RectF
 import android.graphics.SurfaceTexture
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
+import android.util.Size
+import android.view.Surface
 import android.view.TextureView
 import android.view.View
 import android.widget.Button
@@ -18,6 +22,7 @@ import com.camera.framework.R
 import com.camera.framework.callback.CameraStateCallback
 import com.camera.framework.callback.CaptureCallback
 import com.camera.framework.callback.PreviewCallback
+import com.camera.framework.callback.RecordCallback
 import com.camera.framework.core.CameraManager
 import com.camera.framework.model.*
 import java.io.File
@@ -34,7 +39,10 @@ class CameraSampleActivity : AppCompatActivity() {
         
         // 根据 Android 版本请求不同的权限
         private fun getRequiredPermissions(): Array<String> {
-            val permissions = mutableListOf(Manifest.permission.CAMERA)
+            val permissions = mutableListOf(
+                Manifest.permission.CAMERA,
+                Manifest.permission.RECORD_AUDIO  // 录制需要音频权限
+            )
             
             // Android 10 (API 29) 之前需要外部存储权限
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
@@ -49,6 +57,7 @@ class CameraSampleActivity : AppCompatActivity() {
     // UI组件
     private lateinit var textureView: TextureView
     private lateinit var btnCapture: Button
+    private lateinit var btnRecord: Button
     private lateinit var btnSwitch: Button
     
     // 相机管理器
@@ -59,6 +68,13 @@ class CameraSampleActivity : AppCompatActivity() {
     
     // 保存surface引用，用于在相机打开后启动预览
     private var previewSurface: android.view.Surface? = null
+    
+    // 录制状态
+    private var isRecording = false
+    private var currentRecordPath: String? = null
+    
+    // 预览尺寸
+    private var previewSize: Size? = null
     
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -91,9 +107,11 @@ class CameraSampleActivity : AppCompatActivity() {
     private fun initViews() {
         textureView = findViewById(R.id.textureView)
         btnCapture = findViewById(R.id.btnCapture)
+        btnRecord = findViewById(R.id.btnRecord)
         btnSwitch = findViewById(R.id.btnSwitch)
         
         btnCapture.setOnClickListener { takePicture() }
+        btnRecord.setOnClickListener { toggleRecording() }
         btnSwitch.setOnClickListener { switchCamera() }
         
         // 设置TextureView监听器
@@ -160,9 +178,30 @@ class CameraSampleActivity : AppCompatActivity() {
         cameraManager.setPreviewCallback(object : PreviewCallback {
             override fun onPreviewStarted() {
                 Log.i(TAG, "Preview started")
+                
+                // 获取实际的预览尺寸并调整TextureView
+                val capabilities = cameraManager.getCameraCapabilities(currentFacing)
+                capabilities?.let {
+                    val previewResolutions = it.supportedPreviewResolutions
+                    if (previewResolutions.isNotEmpty()) {
+                        // 选择最优的预览尺寸
+                        previewSize = previewResolutions.firstOrNull { size ->
+                            size.width <= 1920 && size.height <= 1080
+                        } ?: previewResolutions.first()
+                        
+                        Log.i(TAG, "Preview size: ${previewSize?.width}x${previewSize?.height}")
+                        
+                        // 调整TextureView比例
+                        runOnUiThread {
+                            configureTextureViewTransform()
+                        }
+                    }
+                }
+                
                 showToast("预览已启动")
                 runOnUiThread {
                     btnCapture.isEnabled = true
+                    btnRecord.isEnabled = true
                     btnSwitch.isEnabled = true
                 }
             }
@@ -171,6 +210,7 @@ class CameraSampleActivity : AppCompatActivity() {
                 Log.i(TAG, "Preview stopped")
                 runOnUiThread {
                     btnCapture.isEnabled = false
+                    btnRecord.isEnabled = false
                 }
             }
         })
@@ -194,6 +234,45 @@ class CameraSampleActivity : AppCompatActivity() {
             override fun onCaptureFailed(errorCode: Int, message: String) {
                 Log.e(TAG, "Capture failed: $errorCode, $message")
                 showToast("拍照失败: $message")
+            }
+        })
+        
+        // 录制回调
+        cameraManager.setRecordCallback(object : RecordCallback {
+            override fun onRecordStarted(outputPath: String) {
+                Log.i(TAG, "Record started: $outputPath")
+                isRecording = true
+                currentRecordPath = outputPath
+                runOnUiThread {
+                    btnRecord.text = "停止录制"
+                    btnCapture.isEnabled = false
+                    btnSwitch.isEnabled = false
+                }
+                showToast("开始录制")
+            }
+            
+            override fun onRecordStopped(outputPath: String, duration: Long) {
+                Log.i(TAG, "Record stopped: $outputPath, duration: ${duration}ms")
+                isRecording = false
+                currentRecordPath = null
+                runOnUiThread {
+                    btnRecord.text = "开始录制"
+                    btnCapture.isEnabled = true
+                    btnSwitch.isEnabled = true
+                }
+                showToast("录制完成: ${duration / 1000}s")
+            }
+            
+            override fun onRecordError(errorCode: Int, message: String) {
+                Log.e(TAG, "Record error: $errorCode, $message")
+                isRecording = false
+                currentRecordPath = null
+                runOnUiThread {
+                    btnRecord.text = "开始录制"
+                    btnCapture.isEnabled = true
+                    btnSwitch.isEnabled = true
+                }
+                showToast("录制错误: $message")
             }
         })
     }
@@ -258,8 +337,111 @@ class CameraSampleActivity : AppCompatActivity() {
     }
     
     /**
-     * 保存图片
+     * 切换录制状态
      */
+    private fun toggleRecording() {
+        if (isRecording) {
+            stopRecording()
+        } else {
+            startRecording()
+        }
+    }
+    
+    /**
+     * 开始录制
+     */
+    private fun startRecording() {
+        try {
+            val moviesDir = getExternalFilesDir(android.os.Environment.DIRECTORY_MOVIES)
+            val outputFile = File(moviesDir, "VID_${System.currentTimeMillis()}.mp4")
+            
+            val config = RecordConfig(
+                outputPath = outputFile.absolutePath,
+                videoSize = null, // 使用默认尺寸
+                videoFrameRate = 30,
+                enableAudio = true
+            )
+            
+            cameraManager.startRecording(config)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to start recording", e)
+            showToast("开始录制失败: ${e.message}")
+        }
+    }
+    
+    /**
+     * 停止录制
+     */
+    private fun stopRecording() {
+        try {
+            cameraManager.stopRecording()
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to stop recording", e)
+            showToast("停止录制失败: ${e.message}")
+        }
+    }
+    
+    /**
+     * 配置TextureView的变换矩阵以适配预览比例
+     */
+    private fun configureTextureViewTransform() {
+        val previewSize = this.previewSize ?: return
+        
+        val viewWidth = textureView.width
+        val viewHeight = textureView.height
+        
+        if (viewWidth == 0 || viewHeight == 0) {
+            Log.w(TAG, "TextureView size not ready")
+            return
+        }
+        
+        Log.d(TAG, "Configuring transform - View: ${viewWidth}x${viewHeight}, Preview: ${previewSize.width}x${previewSize.height}")
+        
+        val matrix = Matrix()
+        val viewRect = RectF(0f, 0f, viewWidth.toFloat(), viewHeight.toFloat())
+        val centerX = viewRect.centerX()
+        val centerY = viewRect.centerY()
+        
+        // 相机预览是竖屏方向，需要旋转90度
+        val previewWidth: Float
+        val previewHeight: Float
+        
+        if (resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT) {
+            // 竖屏时，预览尺寸需要交换
+            previewWidth = previewSize.height.toFloat()
+            previewHeight = previewSize.width.toFloat()
+        } else {
+            previewWidth = previewSize.width.toFloat()
+            previewHeight = previewSize.height.toFloat()
+        }
+        
+        // 计算缩放比例，保证填满屏幕
+        val scaleX: Float
+        val scaleY: Float
+        
+        if (viewWidth * previewHeight > viewHeight * previewWidth) {
+            // View更宽，按宽度缩放
+            scaleX = viewWidth / previewWidth
+            scaleY = (viewWidth / previewWidth) * (previewHeight / viewHeight)
+        } else {
+            // View更高，按高度缩放
+            scaleX = (viewHeight / previewHeight) * (previewWidth / viewWidth)
+            scaleY = viewHeight / previewHeight
+        }
+        
+        Log.d(TAG, "Scale: X=$scaleX, Y=$scaleY")
+        
+        // 应用变换
+        matrix.setScale(scaleX, scaleY, centerX, centerY)
+        
+        // 如果是竖屏，需要逆时针旋转90度（-90度或270度）
+        if (resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT) {
+            matrix.postRotate(270f, centerX, centerY)
+        }
+        
+        textureView.setTransform(matrix)
+        Log.i(TAG, "TextureView transform configured")
+    }
     private fun saveImage(imageData: ImageData) {
         try {
             val picturesDir = getExternalFilesDir(android.os.Environment.DIRECTORY_PICTURES)
@@ -301,6 +483,8 @@ class CameraSampleActivity : AppCompatActivity() {
         
         override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
             Log.i(TAG, "SurfaceTexture size changed: ${width}x${height}")
+            // 尺寸变化时重新配置变换
+            configureTextureViewTransform()
         }
         
         override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
