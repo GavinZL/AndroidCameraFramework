@@ -30,6 +30,7 @@ object CameraErrorCode {
     const val SYSTEM_SERVICE_ERROR = 1004
     
     // 2xxx - 硬件错误
+    const val CAMERA_NOT_AVAILABLE = 2000  // 设备无相机硬件
     const val CAMERA_IN_USE = 2001
     const val CAMERA_DISCONNECTED = 2002
     const val CAMERA_DISABLED = 2003

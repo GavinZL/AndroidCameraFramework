@@ -3,9 +3,13 @@ package com.camera.framework.core
 import android.content.Context
 import android.util.Log
 import android.util.Size
+import com.camera.framework.capability.CaptureController
+import com.camera.framework.capability.PreviewController
+import com.camera.framework.capability.RecordController
 import com.camera.framework.callback.*
 import com.camera.framework.config.ConfigManager
-import com.camera.framework.engine.Camera2Engine
+import com.camera.framework.engine.CameraEngineFactory
+import com.camera.framework.engine.ICameraEngine
 import com.camera.framework.error.CameraErrorCode
 import com.camera.framework.error.CameraException
 import com.camera.framework.error.ErrorHandler
@@ -17,7 +21,10 @@ import com.camera.framework.thread.ThreadManager
 
 /**
  * 相机管理器 - 统一API入口
- * 提供相机的初始化、配置、释放等生命周期管理
+ * 职责：
+ * - 相机生命周期管理（初始化、打开、关闭、释放）
+ * - 引擎选择和切换
+ * - 协调各个Controller的工作
  */
 class CameraManager(private val context: Context) {
     
@@ -31,8 +38,13 @@ class CameraManager(private val context: Context) {
     private val threadManager = ThreadManager()
     private val configManager = ConfigManager(context)
     
-    /** 引擎 */
-    private var camera2Engine: Camera2Engine? = null
+    /** 能力层控制器 */
+    private val previewController = PreviewController(stateManager, errorHandler, configManager, threadManager)
+    private val captureController = CaptureController(stateManager, errorHandler, configManager, threadManager)
+    private val recordController = RecordController(stateManager, errorHandler, configManager, threadManager)
+    
+    /** 引擎（使用接口，支持Camera1和Camera2） */
+    private var cameraEngine: ICameraEngine? = null
     
     /** 配置 */
     private var cameraConfig: CameraConfig = CameraConfig()
@@ -56,7 +68,12 @@ class CameraManager(private val context: Context) {
             errorHandler.enableLog = value
             threadManager.enableLog = value
             configManager.enableLog = value
-            camera2Engine?.enableLog = value
+            cameraEngine?.enableLog = value
+            
+            // 设置Controller日志
+            previewController.enableLog = value
+            captureController.enableLog = value
+            recordController.enableLog = value
         }
     
     /**
@@ -81,14 +98,38 @@ class CameraManager(private val context: Context) {
         // 初始化线程管理器
         threadManager.initialize()
         
-        // 创建Camera2引擎
-        camera2Engine = Camera2Engine(context, configManager, errorHandler, threadManager).apply {
-            enableLog = config.enableLog
+        // 使用工厂创建引擎（根据配置和设备能力选择Camera1或Camera2）
+        cameraEngine = CameraEngineFactory.createEngine(
+            context,
+            config.preferCamera2,
+            configManager,
+            errorHandler,
+            threadManager,
+            config.enableLog
+        )
+        
+        // 检查设备是否有相机硬件
+        if (cameraEngine == null) {
+            logError("No camera hardware available on this device")
+            stateManager.transitionTo(CameraState.ERROR)
+            throw CameraException(
+                CameraErrorCode.CAMERA_NOT_AVAILABLE,
+                "This device does not have camera hardware"
+            )
+        }
+        
+        // 设置引擎回调
+        cameraEngine?.apply {
             setCameraStateCallback(internalCameraStateCallback)
             setPreviewCallback(internalPreviewCallback)
             setCaptureCallback(internalCaptureCallback)
             setRecordCallback(internalRecordCallback)
         }
+        
+        // 设置Controller回调
+        previewController.setPreviewCallback(previewCallback)
+        captureController.setCaptureCallback(captureCallback)
+        recordController.setRecordCallback(recordCallback)
         
         // 转换状态
         stateManager.transitionTo(CameraState.INITIALIZED)
@@ -114,7 +155,7 @@ class CameraManager(private val context: Context) {
         threadManager.runOnCameraThread {
             try {
                 stateManager.transitionTo(CameraState.OPENING)
-                camera2Engine?.openCamera(facing)
+                cameraEngine?.openCamera(facing)
             } catch (e: Exception) {
                 val error = errorHandler.handleException(e, "openCamera")
                 stateManager.transitionTo(CameraState.ERROR)
@@ -139,7 +180,7 @@ class CameraManager(private val context: Context) {
         threadManager.runOnCameraThread {
             try {
                 stateManager.transitionTo(CameraState.CLOSING)
-                camera2Engine?.closeCamera()
+                cameraEngine?.closeCamera()
                 stateManager.transitionTo(CameraState.INITIALIZED)
                 
                 threadManager.runOnMainThread {
@@ -167,15 +208,15 @@ class CameraManager(private val context: Context) {
             try {
                 // 停止预览
                 if (stateManager.getCurrentState() == CameraState.PREVIEWING) {
-                    camera2Engine?.stopPreview()
+                    cameraEngine?.stopPreview()
                 }
                 
                 // 关闭当前相机
-                camera2Engine?.closeCamera()
+                cameraEngine?.closeCamera()
                 
                 // 打开新相机
                 currentFacing = newFacing
-                camera2Engine?.openCamera(newFacing)
+                cameraEngine?.openCamera(newFacing)
             } catch (e: Exception) {
                 val error = errorHandler.handleException(e, "switchCamera")
                 threadManager.runOnMainThread {
@@ -191,24 +232,14 @@ class CameraManager(private val context: Context) {
     fun startPreview(config: PreviewConfig) {
         logInfo("Starting preview")
         
-        if (!stateManager.canExecute(StateOperation.START_PREVIEW)) {
-            throw CameraException(
-                CameraErrorCode.OPERATION_NOT_ALLOWED,
-                "Cannot start preview in current state: ${stateManager.getCurrentState()}"
-            )
-        }
+        val engine = cameraEngine ?: throw CameraException(
+            CameraErrorCode.CAMERA_NOT_OPENED,
+            "Camera engine is null"
+        )
         
-        threadManager.runOnCameraThread {
-            try {
-                camera2Engine?.startPreview(config.surface, config.previewSize)
-                stateManager.transitionTo(CameraState.PREVIEWING)
-            } catch (e: Exception) {
-                val error = errorHandler.handleException(e, "startPreview")
-                threadManager.runOnMainThread {
-                    cameraStateCallback?.onError(error.errorCode, error.message ?: "")
-                }
-            }
-        }
+        // 委托给PreviewController
+        previewController.startPreview(engine, config)
+        stateManager.transitionTo(CameraState.PREVIEWING)
     }
     
     /**
@@ -217,19 +248,11 @@ class CameraManager(private val context: Context) {
     fun stopPreview() {
         logInfo("Stopping preview")
         
-        if (!stateManager.canExecute(StateOperation.STOP_PREVIEW)) {
-            logError("Cannot stop preview in current state: ${stateManager.getCurrentState()}")
-            return
-        }
+        val engine = cameraEngine ?: return
         
-        threadManager.runOnCameraThread {
-            try {
-                camera2Engine?.stopPreview()
-                stateManager.transitionTo(CameraState.OPENED)
-            } catch (e: Exception) {
-                logError("Error stopping preview: ${e.message}")
-            }
-        }
+        // 委托给PreviewController
+        previewController.stopPreview(engine)
+        stateManager.transitionTo(CameraState.OPENED)
     }
     
     /**
@@ -238,25 +261,13 @@ class CameraManager(private val context: Context) {
     fun takePicture(config: CaptureConfig = CaptureConfig()) {
         logInfo("Taking picture")
         
-        if (!stateManager.canExecute(StateOperation.TAKE_PICTURE)) {
-            throw CameraException(
-                CameraErrorCode.OPERATION_NOT_ALLOWED,
-                "Cannot take picture in current state: ${stateManager.getCurrentState()}"
-            )
-        }
+        val engine = cameraEngine ?: throw CameraException(
+            CameraErrorCode.CAMERA_NOT_OPENED,
+            "Camera engine is null"
+        )
         
-        threadManager.runOnCameraThread {
-            try {
-                stateManager.transitionTo(CameraState.CAPTURING)
-                camera2Engine?.takePicture(config)
-            } catch (e: Exception) {
-                val error = errorHandler.handleException(e, "takePicture")
-                stateManager.transitionTo(CameraState.PREVIEWING)
-                threadManager.runOnMainThread {
-                    captureCallback?.onCaptureFailed(error.errorCode, error.message ?: "")
-                }
-            }
-        }
+        // 委托给CaptureController
+        captureController.takePicture(engine, config)
     }
     
     /**
@@ -265,25 +276,13 @@ class CameraManager(private val context: Context) {
     fun startRecording(config: RecordConfig) {
         logInfo("Starting recording: ${config.outputPath}")
         
-        if (!stateManager.canExecute(StateOperation.START_RECORDING)) {
-            throw CameraException(
-                CameraErrorCode.OPERATION_NOT_ALLOWED,
-                "Cannot start recording in current state: ${stateManager.getCurrentState()}"
-            )
-        }
+        val engine = cameraEngine ?: throw CameraException(
+            CameraErrorCode.CAMERA_NOT_OPENED,
+            "Camera engine is null"
+        )
         
-        threadManager.runOnCameraThread {
-            try {
-                stateManager.transitionTo(CameraState.RECORDING)
-                camera2Engine?.startRecording(config)
-            } catch (e: Exception) {
-                val error = errorHandler.handleException(e, "startRecording")
-                stateManager.transitionTo(CameraState.PREVIEWING)
-                threadManager.runOnMainThread {
-                    recordCallback?.onRecordError(error.errorCode, error.message ?: "")
-                }
-            }
-        }
+        // 委托给RecordController
+        recordController.startRecording(engine, config)
     }
     
     /**
@@ -292,24 +291,10 @@ class CameraManager(private val context: Context) {
     fun stopRecording() {
         logInfo("Stopping recording")
         
-        if (!stateManager.canExecute(StateOperation.STOP_RECORDING)) {
-            throw CameraException(
-                CameraErrorCode.OPERATION_NOT_ALLOWED,
-                "Cannot stop recording in current state: ${stateManager.getCurrentState()}"
-            )
-        }
+        val engine = cameraEngine ?: return
         
-        threadManager.runOnCameraThread {
-            try {
-                camera2Engine?.stopRecording()
-                stateManager.transitionTo(CameraState.PREVIEWING)
-            } catch (e: Exception) {
-                val error = errorHandler.handleException(e, "stopRecording")
-                threadManager.runOnMainThread {
-                    recordCallback?.onRecordError(error.errorCode, error.message ?: "")
-                }
-            }
-        }
+        // 委托给RecordController
+        recordController.stopRecording(engine)
     }
     
     /**
@@ -325,7 +310,7 @@ class CameraManager(private val context: Context) {
         
         threadManager.runOnCameraThread {
             try {
-                camera2Engine?.setFlashMode(mode)
+                cameraEngine?.setFlashMode(mode)
             } catch (e: Exception) {
                 logError("Error setting flash mode: ${e.message}")
             }
@@ -345,7 +330,7 @@ class CameraManager(private val context: Context) {
         
         threadManager.runOnCameraThread {
             try {
-                camera2Engine?.setFocusMode(mode)
+                cameraEngine?.setFocusMode(mode)
             } catch (e: Exception) {
                 logError("Error setting focus mode: ${e.message}")
             }
@@ -365,7 +350,7 @@ class CameraManager(private val context: Context) {
         
         threadManager.runOnCameraThread {
             try {
-                camera2Engine?.setZoomRatio(ratio)
+                cameraEngine?.setZoomRatio(ratio)
             } catch (e: Exception) {
                 logError("Error setting zoom ratio: ${e.message}")
             }
@@ -385,9 +370,116 @@ class CameraManager(private val context: Context) {
         
         threadManager.runOnCameraThread {
             try {
-                camera2Engine?.setExposureCompensation(value)
+                cameraEngine?.setExposureCompensation(value)
             } catch (e: Exception) {
                 logError("Error setting exposure compensation: ${e.message}")
+            }
+        }
+    }
+    
+    /**
+     * 设置预览分辨率
+     * @param size 预览尺寸，传null则自动选择最优尺寸
+     * @param applyNow 是否立即应用（重启预览），默认false
+     */
+    fun setPreviewResolution(size: Size?, applyNow: Boolean = false) {
+        logInfo("Setting preview resolution: ${size?.width}x${size?.height}, applyNow: $applyNow")
+        
+        if (!stateManager.canExecute(StateOperation.SET_PARAMETERS)) {
+            logError("Cannot set parameters in current state: ${stateManager.getCurrentState()}")
+            return
+        }
+        
+        threadManager.runOnCameraThread {
+            try {
+                cameraEngine?.setPreviewResolution(size, applyNow)
+            } catch (e: Exception) {
+                logError("Error setting preview resolution: ${e.message}")
+            }
+        }
+    }
+    
+    /**
+     * 设置拍照分辨率
+     * @param size 拍照尺寸，传null则自动选择最大尺寸
+     * @param applyNow 是否立即应用（重新创建ImageReader），默认false
+     */
+    fun setCaptureResolution(size: Size?, applyNow: Boolean = false) {
+        logInfo("Setting capture resolution: ${size?.width}x${size?.height}, applyNow: $applyNow")
+        
+        if (!stateManager.canExecute(StateOperation.SET_PARAMETERS)) {
+            logError("Cannot set parameters in current state: ${stateManager.getCurrentState()}")
+            return
+        }
+        
+        threadManager.runOnCameraThread {
+            try {
+                cameraEngine?.setCaptureResolution(size, applyNow)
+            } catch (e: Exception) {
+                logError("Error setting capture resolution: ${e.message}")
+            }
+        }
+    }
+    
+    /**
+     * 设置录像分辨率
+     * @param size 录像尺寸，传null则自动选择1080p
+     */
+    fun setVideoResolution(size: Size?) {
+        logInfo("Setting video resolution: ${size?.width}x${size?.height}")
+        
+        if (!stateManager.canExecute(StateOperation.SET_PARAMETERS)) {
+            logError("Cannot set parameters in current state: ${stateManager.getCurrentState()}")
+            return
+        }
+        
+        threadManager.runOnCameraThread {
+            try {
+                cameraEngine?.setVideoResolution(size)
+            } catch (e: Exception) {
+                logError("Error setting video resolution: ${e.message}")
+            }
+        }
+    }
+    
+    /**
+     * 设置预览帧率范围
+     * @param fpsRange 帧率范围，传null则使用默认值
+     */
+    fun setPreviewFrameRate(fpsRange: android.util.Range<Int>?) {
+        logInfo("Setting preview frame rate: $fpsRange")
+        
+        if (!stateManager.canExecute(StateOperation.SET_PARAMETERS)) {
+            logError("Cannot set parameters in current state: ${stateManager.getCurrentState()}")
+            return
+        }
+        
+        threadManager.runOnCameraThread {
+            try {
+                cameraEngine?.setPreviewFrameRate(fpsRange)
+            } catch (e: Exception) {
+                logError("Error setting preview frame rate: ${e.message}")
+            }
+        }
+    }
+    
+    /**
+     * 设置录像帧率
+     * @param fps 帧率，传null则使用默认30fps
+     */
+    fun setVideoFrameRate(fps: Int?) {
+        logInfo("Setting video frame rate: $fps")
+        
+        if (!stateManager.canExecute(StateOperation.SET_PARAMETERS)) {
+            logError("Cannot set parameters in current state: ${stateManager.getCurrentState()}")
+            return
+        }
+        
+        threadManager.runOnCameraThread {
+            try {
+                cameraEngine?.setVideoFrameRate(fps)
+            } catch (e: Exception) {
+                logError("Error setting video frame rate: ${e.message}")
             }
         }
     }
@@ -443,6 +535,20 @@ class CameraManager(private val context: Context) {
     }
     
     /**
+     * 检查设备是否有相机硬件
+     */
+    fun hasCameraAvailable(): Boolean {
+        return CameraEngineFactory.hasCameraAvailable(context)
+    }
+    
+    /**
+     * 检查当前相机引擎是否可用
+     */
+    fun isCameraEngineAvailable(): Boolean {
+        return cameraEngine != null
+    }
+    
+    /**
      * 设置回调接口
      */
     fun setCameraStateCallback(callback: CameraStateCallback?) {
@@ -478,7 +584,7 @@ class CameraManager(private val context: Context) {
         
         // 关闭相机
         if (stateManager.getCurrentState() != CameraState.INITIALIZED) {
-            camera2Engine?.closeCamera()
+            cameraEngine?.closeCamera()
         }
         
         // 释放线程
@@ -560,14 +666,18 @@ class CameraManager(private val context: Context) {
         }
         
         override fun onCaptureCompleted(imageData: ImageData) {
-            stateManager.transitionTo(CameraState.PREVIEWING)
+            // 通知CaptureController重置状态
+            captureController.resetCaptureState()
+            
             threadManager.runOnMainThread {
                 captureCallback?.onCaptureCompleted(imageData)
             }
         }
         
         override fun onCaptureFailed(errorCode: Int, message: String) {
-            stateManager.transitionTo(CameraState.PREVIEWING)
+            // 通知CaptureController重置状态
+            captureController.resetCaptureState()
+            
             threadManager.runOnMainThread {
                 captureCallback?.onCaptureFailed(errorCode, message)
             }

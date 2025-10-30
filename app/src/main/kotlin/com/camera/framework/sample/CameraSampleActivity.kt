@@ -9,11 +9,15 @@ import android.graphics.SurfaceTexture
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
+import android.util.Range
 import android.util.Size
 import android.view.Surface
 import android.view.TextureView
 import android.view.View
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.Spinner
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
@@ -59,6 +63,10 @@ class CameraSampleActivity : AppCompatActivity() {
     private lateinit var btnCapture: Button
     private lateinit var btnRecord: Button
     private lateinit var btnSwitch: Button
+    private lateinit var spinnerPreviewResolution: Spinner
+    private lateinit var spinnerCaptureResolution: Spinner
+    private lateinit var spinnerVideoResolution: Spinner
+    private lateinit var spinnerFrameRate: Spinner
     
     // 相机管理器
     private lateinit var cameraManager: CameraManager
@@ -109,6 +117,10 @@ class CameraSampleActivity : AppCompatActivity() {
         btnCapture = findViewById(R.id.btnCapture)
         btnRecord = findViewById(R.id.btnRecord)
         btnSwitch = findViewById(R.id.btnSwitch)
+        spinnerPreviewResolution = findViewById(R.id.spinnerPreviewResolution)
+        spinnerCaptureResolution = findViewById(R.id.spinnerCaptureResolution)
+        spinnerVideoResolution = findViewById(R.id.spinnerVideoResolution)
+        spinnerFrameRate = findViewById(R.id.spinnerFrameRate)
         
         btnCapture.setOnClickListener { takePicture() }
         btnRecord.setOnClickListener { toggleRecording() }
@@ -116,6 +128,9 @@ class CameraSampleActivity : AppCompatActivity() {
         
         // 设置TextureView监听器
         textureView.surfaceTextureListener = surfaceTextureListener
+        
+        // 初始化Spinner（稍后在相机打开后填充数据）
+        setupSpinners()
     }
     
     /**
@@ -151,6 +166,11 @@ class CameraSampleActivity : AppCompatActivity() {
             override fun onOpened(cameraId: String) {
                 Log.i(TAG, "Camera opened: $cameraId")
                 showToast("相机已打开")
+                
+                // 填充Spinner数据
+                runOnUiThread {
+                    populateSpinners()
+                }
                 
                 // 相机打开后，如果surface已就绪，则启动预览
                 previewSurface?.let { surface ->
@@ -435,7 +455,7 @@ class CameraSampleActivity : AppCompatActivity() {
         matrix.setScale(scaleX, scaleY, centerX, centerY)
         
         // 如果是竖屏，需要逆时针旋转90度（-90度或270度）
-        if (resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT) {
+        if (resources.configuration.orientation != android.content.res.Configuration.ORIENTATION_PORTRAIT) {
             matrix.postRotate(270f, centerX, centerY)
         }
         
@@ -562,6 +582,115 @@ class CameraSampleActivity : AppCompatActivity() {
         runOnUiThread {
             Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
         }
+    }
+    
+    /**
+     * 设置Spinner
+     */
+    private fun setupSpinners() {
+        // 预览分辨率Spinner
+        spinnerPreviewResolution.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (position == 0) return // 自动选项
+                val size = parent?.getItemAtPosition(position) as? Size
+                size?.let {
+                    Log.d(TAG, "Setting preview resolution: ${it.width}x${it.height}")
+                    cameraManager.setPreviewResolution(it, applyNow = true)
+                }
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+        
+        // 拍照分辨率Spinner
+        spinnerCaptureResolution.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (position == 0) return // 自动选项
+                val size = parent?.getItemAtPosition(position) as? Size
+                size?.let {
+                    Log.d(TAG, "Setting capture resolution: ${it.width}x${it.height}")
+                    cameraManager.setCaptureResolution(it, applyNow = true)
+                }
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+        
+        // 录像分辨率Spinner
+        spinnerVideoResolution.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (position == 0) return // 自动选项
+                val size = parent?.getItemAtPosition(position) as? Size
+                size?.let {
+                    Log.d(TAG, "Setting video resolution: ${it.width}x${it.height}")
+                    cameraManager.setVideoResolution(it)
+                }
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+        
+        // 帧率Spinner
+        spinnerFrameRate.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (position == 0) return // 自动选项
+                val item = parent?.getItemAtPosition(position) as? String
+                item?.let {
+                    val fps = it.replace("fps", "").trim().toIntOrNull()
+                    fps?.let { f ->
+                        Log.d(TAG, "Setting frame rate: ${f}fps")
+                        cameraManager.setPreviewFrameRate(Range(f, f))
+                    }
+                }
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+    }
+    
+    /**
+     * 填充Spinner数据
+     */
+    private fun populateSpinners() {
+        val capabilities = cameraManager.getCameraCapabilities(currentFacing) ?: return
+        
+        // 预览分辨率
+        val previewSizes = mutableListOf<String>()
+        previewSizes.add("自动")
+        capabilities.supportedPreviewResolutions.forEach { size ->
+            previewSizes.add("${size.width}x${size.height}")
+        }
+        val previewAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, previewSizes)
+        previewAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        spinnerPreviewResolution.adapter = previewAdapter
+        
+        // 拍照分辨率
+        val captureSizes = mutableListOf<String>()
+        captureSizes.add("自动")
+        capabilities.supportedCaptureResolutions.forEach { size ->
+            captureSizes.add("${size.width}x${size.height}")
+        }
+        val captureAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, captureSizes)
+        captureAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        spinnerCaptureResolution.adapter = captureAdapter
+        
+        // 录像分辨率
+        val videoSizes = mutableListOf<String>()
+        videoSizes.add("自动")
+        capabilities.supportedVideoResolutions.forEach { size ->
+            videoSizes.add("${size.width}x${size.height}")
+        }
+        val videoAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, videoSizes)
+        videoAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        spinnerVideoResolution.adapter = videoAdapter
+        
+        // 帧率
+        val frameRates = mutableListOf<String>()
+        frameRates.add("自动")
+        capabilities.supportedVideoFrameRates.forEach { fps ->
+            frameRates.add("${fps}fps")
+        }
+        val frameRateAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, frameRates)
+        frameRateAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        spinnerFrameRate.adapter = frameRateAdapter
+        
+        Log.i(TAG, "Spinners populated with camera capabilities")
     }
     
     override fun onDestroy() {

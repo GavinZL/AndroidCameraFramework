@@ -31,7 +31,7 @@ class Camera2Engine(
     private val configManager: ConfigManager,
     private val errorHandler: ErrorHandler,
     private val threadManager: ThreadManager
-) {
+) : ICameraEngine {
     companion object {
         private const val TAG = "Camera2Engine"
         private const val MAX_PREVIEW_WIDTH = 1920
@@ -40,7 +40,7 @@ class Camera2Engine(
     }
     
     /** 是否启用日志 */
-    var enableLog: Boolean = false
+    override var enableLog: Boolean = false
     
     /** 系统CameraManager */
     private val cameraManager: android.hardware.camera2.CameraManager by lazy {
@@ -83,33 +83,40 @@ class Camera2Engine(
     private var currentZoomRatio: Float = 1.0f
     private var currentExposureCompensation: Int = 0
     
+    /** 分辨率和帧率设置 */
+    private var customPreviewSize: Size? = null
+    private var customCaptureSize: Size? = null
+    private var customVideoSize: Size? = null
+    private var customPreviewFrameRate: android.util.Range<Int>? = null
+    private var customVideoFrameRate: Int? = null
+    
     /**
      * 设置回调
      */
-    fun setCameraStateCallback(callback: CameraStateCallback?) {
+    override fun setCameraStateCallback(callback: CameraStateCallback?) {
         this.cameraStateCallback = callback
     }
     
-    fun setPreviewCallback(callback: PreviewCallback?) {
+    override fun setPreviewCallback(callback: PreviewCallback?) {
         this.previewCallback = callback
     }
     
-    fun setCaptureCallback(callback: CaptureCallback?) {
+    override fun setCaptureCallback(callback: CaptureCallback?) {
         this.captureCallback = callback
     }
     
-    fun setRecordCallback(callback: RecordCallback?) {
+    override fun setRecordCallback(callback: RecordCallback?) {
         this.recordCallback = callback
     }
     
-    fun setFocusCallback(callback: FocusCallback?) {
+    override fun setFocusCallback(callback: FocusCallback?) {
         this.focusCallback = callback
     }
     
     /**
      * 打开相机
      */
-    fun openCamera(facing: CameraFacing) {
+    override fun openCamera(facing: CameraFacing) {
         logInfo("Opening camera: $facing")
         
         val cameraId = configManager.findCameraId(facing)
@@ -132,7 +139,7 @@ class Camera2Engine(
     /**
      * 关闭相机
      */
-    fun closeCamera() {
+    override fun closeCamera() {
         logInfo("Closing camera")
         
         try {
@@ -162,7 +169,7 @@ class Camera2Engine(
     /**
      * 开始预览
      */
-    fun startPreview(surface: Surface, previewSize: Size?) {
+    override fun startPreview(surface: Surface, previewSize: Size?) {
         logInfo("Starting preview")
         
         val device = cameraDevice ?: throw CameraException(
@@ -180,6 +187,9 @@ class Camera2Engine(
         // 验证和选择预览尺寸
         val finalSize = if (previewSize != null) {
             configManager.validatePreviewSize(cameraId, previewSize)
+        } else if (customPreviewSize != null) {
+            // 使用自定义预览尺寸
+            configManager.validatePreviewSize(cameraId, customPreviewSize!!)
         } else {
             val capabilities = configManager.getCameraCapabilities(cameraId)
             CameraUtils.chooseOptimalPreviewSize(
@@ -193,7 +203,11 @@ class Camera2Engine(
         
         try {
             // 预先创建 ImageReader 用于拍照
-            val captureSize = configManager.validateCaptureSize(cameraId, null)
+            val captureSize = if (customCaptureSize != null) {
+                configManager.validateCaptureSize(cameraId, customCaptureSize)
+            } else {
+                configManager.validateCaptureSize(cameraId, null)
+            }
             if (imageReader == null || imageReader?.width != captureSize.width) {
                 imageReader?.close()
                 imageReader = ImageReader.newInstance(
@@ -230,7 +244,7 @@ class Camera2Engine(
     /**
      * 停止预览
      */
-    fun stopPreview() {
+    override fun stopPreview() {
         logInfo("Stopping preview")
         
         try {
@@ -244,9 +258,95 @@ class Camera2Engine(
     }
     
     /**
+     * 重启预览（用于应用新的分辨率设置）
+     */
+    private fun restartPreview() {
+        logInfo("Restarting preview to apply new resolution")
+        
+        val surface = previewSurface ?: run {
+            logError("Preview surface is null, cannot restart preview")
+            return
+        }
+        
+        val device = cameraDevice ?: run {
+            logError("Camera device is null, cannot restart preview")
+            return
+        }
+        
+        val cameraId = currentCameraId ?: run {
+            logError("Camera ID is null, cannot restart preview")
+            return
+        }
+        
+        try {
+            // 停止当前预览
+            captureSession?.stopRepeating()
+            captureSession?.close()
+            captureSession = null
+            
+            // 验证和选择预览尺寸
+            val finalSize = if (customPreviewSize != null) {
+                configManager.validatePreviewSize(cameraId, customPreviewSize!!)
+            } else {
+                val capabilities = configManager.getCameraCapabilities(cameraId)
+                CameraUtils.chooseOptimalPreviewSize(
+                    capabilities.supportedPreviewResolutions,
+                    MAX_PREVIEW_WIDTH,
+                    MAX_PREVIEW_HEIGHT
+                )
+            }
+            
+            logInfo("Restarting preview with size: ${finalSize.width}x${finalSize.height}")
+            
+            // 重新创建 ImageReader 用于拍照
+            val captureSize = if (customCaptureSize != null) {
+                configManager.validateCaptureSize(cameraId, customCaptureSize)
+            } else {
+                configManager.validateCaptureSize(cameraId, null)
+            }
+            
+            if (imageReader?.width != captureSize.width || imageReader?.height != captureSize.height) {
+                imageReader?.close()
+                imageReader = ImageReader.newInstance(
+                    captureSize.width,
+                    captureSize.height,
+                    android.graphics.ImageFormat.JPEG,
+                    IMAGE_READER_MAX_IMAGES
+                ).apply {
+                    setOnImageAvailableListener(imageAvailableListener, threadManager.getCallbackHandler())
+                }
+                logInfo("Recreated ImageReader: ${captureSize.width}x${captureSize.height}")
+            }
+            
+            // 创建预览请求
+            previewRequestBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                addTarget(surface)
+                applyDefaultParameters(this, cameraId)
+            }
+            
+            // 重新创建捕获会话
+            val surfaces = mutableListOf(surface)
+            imageReader?.surface?.let { surfaces.add(it) }
+            
+            device.createCaptureSession(
+                surfaces,
+                sessionStateCallback,
+                threadManager.getCameraHandler()
+            )
+            
+        } catch (e: Exception) {
+            logError("Error restarting preview: ${e.message}")
+            val error = errorHandler.handleException(e, "restartPreview")
+            threadManager.runOnMainThread {
+                cameraStateCallback?.onError(error.errorCode, error.message ?: "")
+            }
+        }
+    }
+    
+    /**
      * 拍照
      */
-    fun takePicture(config: CaptureConfig) {
+    override fun takePicture(config: CaptureConfig) {
         logInfo("Taking picture")
         
         val device = cameraDevice ?: throw CameraException(
@@ -309,7 +409,7 @@ class Camera2Engine(
     /**
      * 开始录制
      */
-    fun startRecording(config: RecordConfig) {
+    override fun startRecording(config: RecordConfig) {
         logInfo("Starting recording: ${config.outputPath}")
         
         val device = cameraDevice ?: throw CameraException(
@@ -331,7 +431,11 @@ class Camera2Engine(
         
         try {
             // 验证视频尺寸
-            val videoSize = configManager.validateVideoSize(cameraId, config.videoSize)
+            val videoSize = if (customVideoSize != null) {
+                configManager.validateVideoSize(cameraId, customVideoSize)
+            } else {
+                configManager.validateVideoSize(cameraId, config.videoSize)
+            }
             logInfo("Video size: ${videoSize.width}x${videoSize.height}")
             
             // 创建MediaRecorder
@@ -410,7 +514,7 @@ class Camera2Engine(
     /**
      * 停止录制
      */
-    fun stopRecording() {
+    override fun stopRecording() {
         logInfo("Stopping recording")
         
         val config = currentRecordConfig ?: throw CameraException(
@@ -500,8 +604,9 @@ class Camera2Engine(
             // 设置视频尺寸
             setVideoSize(videoSize.width, videoSize.height)
             
-            // 设置视频帧率
-            setVideoFrameRate(config.videoFrameRate)
+            // 设置视频帧率，优先使用自定义帧率
+            val frameRate = customVideoFrameRate ?: config.videoFrameRate
+            setVideoFrameRate(frameRate)
             
             // 设置视频码率
             setVideoEncodingBitRate(config.videoBitRate)
@@ -585,12 +690,17 @@ class Camera2Engine(
         if (currentExposureCompensation != 0) {
             builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, currentExposureCompensation)
         }
+        
+        // 帧率设置
+        if (customPreviewFrameRate != null) {
+            builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, customPreviewFrameRate)
+        }
     }
     
     /**
      * 设置闪光灯模式
      */
-    fun setFlashMode(mode: FlashMode) {
+    override fun setFlashMode(mode: FlashMode) {
         currentFlashMode = mode
         updatePreviewRequest()
     }
@@ -598,7 +708,7 @@ class Camera2Engine(
     /**
      * 设置对焦模式
      */
-    fun setFocusMode(mode: FocusMode) {
+    override fun setFocusMode(mode: FocusMode) {
         currentFocusMode = mode
         updatePreviewRequest()
     }
@@ -606,7 +716,7 @@ class Camera2Engine(
     /**
      * 设置缩放
      */
-    fun setZoomRatio(ratio: Float) {
+    override fun setZoomRatio(ratio: Float) {
         val cameraId = currentCameraId ?: return
         currentZoomRatio = configManager.validateZoomRatio(cameraId, ratio)
         updatePreviewRequest()
@@ -615,10 +725,67 @@ class Camera2Engine(
     /**
      * 设置曝光补偿
      */
-    fun setExposureCompensation(value: Int) {
+    override fun setExposureCompensation(value: Int) {
         val cameraId = currentCameraId ?: return
         currentExposureCompensation = configManager.validateExposureCompensation(cameraId, value)
         updatePreviewRequest()
+    }
+    
+    /**
+     * 设置预览分辨率
+     * @param size 预览尺寸，传null则自动选择最优尺寸
+     * @param applyNow 是否立即应用（重启预览），默认false
+     */
+    override fun setPreviewResolution(size: Size?, applyNow: Boolean) {
+        logInfo("Setting preview resolution: ${size?.width}x${size?.height}, applyNow: $applyNow")
+        customPreviewSize = size
+        
+        if (applyNow && previewSurface != null) {
+            // 立即重启预览以应用新分辨率
+            restartPreview()
+        }
+    }
+    
+    /**
+     * 设置拍照分辨率
+     * @param size 拍照尺寸，传null则自动选择最大尺寸
+     * @param applyNow 是否立即应用（重新创建ImageReader），默认false
+     */
+    override fun setCaptureResolution(size: Size?, applyNow: Boolean) {
+        logInfo("Setting capture resolution: ${size?.width}x${size?.height}, applyNow: $applyNow")
+        customCaptureSize = size
+        
+        if (applyNow && previewSurface != null) {
+            // 立即重启预览以重新创建ImageReader
+            restartPreview()
+        }
+    }
+    
+    /**
+     * 设置录像分辨率
+     */
+    override fun setVideoResolution(size: Size?) {
+        logInfo("Setting video resolution: ${size?.width}x${size?.height}")
+        customVideoSize = size
+        // 录像时会使用此设置
+    }
+    
+    /**
+     * 设置预览帧率
+     */
+    override fun setPreviewFrameRate(fpsRange: android.util.Range<Int>?) {
+        logInfo("Setting preview frame rate: $fpsRange")
+        customPreviewFrameRate = fpsRange
+        updatePreviewRequest()
+    }
+    
+    /**
+     * 设置录像帧率
+     */
+    override fun setVideoFrameRate(fps: Int?) {
+        logInfo("Setting video frame rate: $fps")
+        customVideoFrameRate = fps
+        // 录像时会使用此设置
     }
     
     /**
